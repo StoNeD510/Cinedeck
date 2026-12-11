@@ -112,8 +112,14 @@ class PlayerActivity : ComponentActivity() {
         if (isFinishing) { teardown?.invoke(); teardown = null }
     }
 
+    override fun onStart() {
+        super.onStart()
+        com.cinedeck.app.data.Sync.activityStarted()
+    }
+
     override fun onStop() {
         super.onStop()
+        com.cinedeck.app.data.Sync.activityStopped()
         com.cinedeck.app.data.Sync.onBackground() // TV switched off or app left mid-episode: push the position now
     }
 

@@ -103,8 +103,14 @@ class MainActivity : ComponentActivity() {
         com.cinedeck.app.data.Sync.onForeground()
     }
 
+    override fun onStart() {
+        super.onStart()
+        com.cinedeck.app.data.Sync.activityStarted()
+    }
+
     override fun onStop() {
         super.onStop()
+        com.cinedeck.app.data.Sync.activityStopped()
         com.cinedeck.app.data.Sync.onBackground()
     }
 

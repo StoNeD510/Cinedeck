@@ -45,21 +45,44 @@ object Sync {
     @Volatile private var lastRun = 0L
 
     fun init() {
-        Store.onLocalChange = { schedule() }
+        Store.onLocalChange = { routine -> schedule(routine) }
         if (enabled) now("start") else _status.value = Status()
+    }
+
+    // While any screen of the app is showing, check the cloud copy every two minutes so changes made on another
+    // device appear without reopening the app.
+    private var started = 0
+    private var ticker: Job? = null
+    @Synchronized fun activityStarted() {
+        if (++started == 1) ticker = scope.launch {
+            while (true) { delay(120_000); if (enabled && System.currentTimeMillis() - lastRun > 100_000) run("periodic", pullOnly = true) }
+        }
+    }
+    @Synchronized fun activityStopped() {
+        if (--started <= 0) { started = 0; ticker?.cancel(); ticker = null }
     }
 
     val enabled get() = Store.settings.syncToken.isNotBlank()
 
-    /** A local change happened: push once things have been quiet for 45 s (at most 15 min after the first change). */
-    private fun schedule() {
+    /**
+     * A local change happened. Deliberate changes (marked watched, finished an episode, My List, addons) are pushed
+     * a few seconds later. The player's routine position saves wait until things have been quiet for 45 s, or at
+     * most 15 min after the first one, so a long episode doesn't produce a stream of uploads.
+     */
+    private fun schedule(routine: Boolean) {
         if (!enabled) return
         val t = System.currentTimeMillis()
         if (firstDirtyAt == 0L) firstDirtyAt = t
-        val wait = if (t - firstDirtyAt > 15 * 60_000) 0L else 45_000L
+        if (!routine) urgentUntil = t + 6_000
+        val wait = when {
+            t < urgentUntil -> 4_000L // a routine save right after a deliberate change must not push it back to 45 s
+            t - firstDirtyAt > 15 * 60_000 -> 0L
+            else -> 45_000L
+        }
         pending?.cancel()
         pending = scope.launch { delay(wait); run("change") }
     }
+    @Volatile private var urgentUntil = 0L
 
     /** App came to the front: pick up what other devices did, unless we synced within the last minute. */
     fun onForeground() { if (enabled && System.currentTimeMillis() - lastRun > 60_000) now("foreground") }
@@ -75,7 +98,7 @@ object Sync {
         if (token.isBlank()) { pending?.cancel(); _status.value = Status() } else now("token")
     }
 
-    private suspend fun run(reason: String) = lock.withLock {
+    private suspend fun run(reason: String, pullOnly: Boolean = false) = lock.withLock {
         val token = Store.settings.syncToken
         if (token.isBlank()) return@withLock
         _status.value = _status.value.copy(state = "syncing", message = "Syncing…")
@@ -88,13 +111,18 @@ object Sync {
                 val merged = merge(local.toDoc(), remote ?: SyncDoc(), System.currentTimeMillis())
                 apply(merged)
                 val upToDate = remote != null && merged == remote
-                if (upToDate || push(token, repo, merged, sha)) break
+                // A periodic check only brings changes in; anything of ours still waiting goes out on its own schedule.
+                if (upToDate || pullOnly) break
+                if (push(token, repo, merged, sha)) break
                 if (++tries >= 4) throw IOException("Another device kept changing the file; will retry")
             }
-            firstDirtyAt = 0L
+            if (!pullOnly) firstDirtyAt = 0L
             lastRun = System.currentTimeMillis()
             _status.value = Status("idle", "Synced", lastRun)
-            com.cinedeck.app.player.PlayerLog.add("Sync ($reason): ok")
+            if (!pullOnly) com.cinedeck.app.player.PlayerLog.add("Sync ($reason): ok")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            _status.value = _status.value.copy(state = "idle")
+            throw e
         } catch (e: Exception) {
             lastRun = System.currentTimeMillis()
             _status.value = _status.value.copy(state = "error", message = e.message ?: "Sync failed")

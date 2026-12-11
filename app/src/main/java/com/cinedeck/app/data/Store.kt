@@ -41,9 +41,10 @@ object Store {
     }
 
     /** Called after every local change to synced data (not after a merge from the cloud). */
-    @Volatile var onLocalChange: (() -> Unit)? = null
+    @Volatile var onLocalChange: ((routine: Boolean) -> Unit)? = null
 
-    fun edit(block: (AppData) -> AppData) {
+    /** [routine] marks the player's periodic position saves, which don't need to reach other devices right away. */
+    fun edit(routine: Boolean = false, block: (AppData) -> AppData) {
         var changed = false
         _data.update { before ->
             val after = block(before)
@@ -64,7 +65,7 @@ object Store {
         }
         com.cinedeck.app.ui.ThemeState.palette = com.cinedeck.app.ui.paletteFor(_data.value.settings.theme)
         saveSignal.trySend(Unit)
-        if (changed) onLocalChange?.invoke()
+        if (changed) onLocalChange?.invoke(routine)
     }
 
     /** Applies the result of a sync merge. Unlike [edit], nothing here counts as a local change. */
@@ -86,7 +87,14 @@ object Store {
     fun removeFromLibrary(id: String) = edit { d -> d.copy(library = d.library.filterNot { it.id == id }) }
 
     // ----- progress / watched -----
-    fun saveProgress(req: PlayRequest, position: Long, duration: Long) = edit { d ->
+    fun saveProgress(req: PlayRequest, position: Long, duration: Long) {
+        val nowWatched = duration > 0 && position >= duration * 0.95
+        val was = _data.value.progress[req.videoId]?.watched == true
+        // Position ticks are routine; crossing into "watched" is news other devices should get promptly.
+        edit(routine = nowWatched == was) { d -> progressFor(d, req, position, duration) }
+    }
+
+    private fun progressFor(d: AppData, req: PlayRequest, position: Long, duration: Long): AppData {
         val watched = duration > 0 && position >= duration * 0.95
         val old = d.progress[req.videoId]
         val p = Progress(
@@ -97,7 +105,7 @@ object Store {
             watched = watched || (old?.watched == true && position < 60_000),
             updatedAt = System.currentTimeMillis(),
         )
-        d.copy(progress = d.progress + (req.videoId to p))
+        return d.copy(progress = d.progress + (req.videoId to p))
     }
 
     /** Episode or movie finished (Up next pressed, or played to the end). */
